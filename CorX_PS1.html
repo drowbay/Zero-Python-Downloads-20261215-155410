@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CorX · Virtuelle PS1</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#e3eeeb;background:#101817;font:16px/1.5 system-ui,sans-serif}
+main{width:min(900px,100%);margin:auto;padding:clamp(16px,5vw,44px)}
+h1{font-size:clamp(2rem,7vw,3rem);margin:0}
+p{margin-top:.4rem;color:#bacdc7}
+.controls{display:flex;flex-wrap:wrap;gap:.7rem;margin:1.4rem 0 .7rem}
+button{border:1px solid #61877a;border-radius:8px;padding:.7rem 1rem;min-height:44px;background:#243631;color:#e3eeeb;font:inherit;cursor:pointer}
+#demo{background:#a5edd0;color:#10271e;font-weight:650}
+button:disabled{opacity:.55;cursor:default}
+#display{width:100%;height:clamp(280px,62vw,560px);margin-top:1rem;background:#070c0b;border:1px solid #35534a;border-radius:10px;overflow:hidden}
+#game{width:100%;height:100%}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#a5edd0}
+[hidden]{display:none!important}
+</style>
+<main>
+<h1>CorX</h1>
+<p>Virtuelle PS1 · Browser-Prototyp mit PCSX ReARMed</p>
+<div class="controls">
+<button id="demo" type="button">Test-Disc starten</button>
+<button id="pick" type="button">Disc öffnen</button>
+<button id="reset" type="button" hidden>Zurück zum Start</button>
+<input id="file" type="file" accept=".chd,.iso,.pbp,.zip,.cue,.bin" hidden>
+</div>
+<p>Internetverbindung zum Laden des Emulators erforderlich. Für BIN/CUE beide Dateien gemeinsam in ein ZIP legen.</p>
+<pre id="log" role="status" aria-live="polite">Bereit</pre>
+<div id="display" hidden><div id="game"></div></div>
+</main>
+<script>
+"use strict";
+const cdn = "https://cdn.emulatorjs.org/4.2.3/data/";
+const byId = id => document.getElementById(id);
+const status = message => { byId("log").textContent = message; };
+const filePicker = byId("file");
+let discUrl;
+
+function boot(disc) {
+  if (discUrl) return;
+  discUrl = URL.createObjectURL(disc);
+  byId("demo").disabled = byId("pick").disabled = true;
+  byId("reset").hidden = byId("display").hidden = false;
+  status("DISC_HANDOFF → PS1-Kern wird geladen");
+
+  const timeout = setTimeout(() => {
+    status("Der PS1-Kern hat den Start noch nicht bestätigt. Prüfe die Internetverbindung. Falls ein Startknopf erscheint, tippe ihn an.");
+  }, 45000);
+
+  Object.assign(window, {
+    EJS_player: "#game",
+    EJS_core: "pcsx_rearmed",
+    EJS_gameUrl: discUrl + "#" + encodeURIComponent(disc.name),
+    EJS_gameName: disc.name,
+    EJS_pathtodata: cdn,
+    EJS_threads: false,
+    EJS_startOnLoaded: true,
+    EJS_ready: () => status("PS1-Kern bereit · " + disc.name),
+    EJS_onGameStart: () => {
+      clearTimeout(timeout);
+      status("Emulation gestartet · " + disc.name);
+    }
+  });
+
+  const loader = document.createElement("script");
+  loader.src = cdn + "loader.js";
+  loader.onerror = () => {
+    clearTimeout(timeout);
+    status("EmulatorJS konnte nicht geladen werden. Prüfe die Internetverbindung und starte CorX erneut.");
+  };
+  document.head.append(loader);
+}
+
+byId("pick").onclick = () => filePicker.click();
+byId("reset").onclick = () => location.reload();
+filePicker.onchange = () => {
+  const disc = filePicker.files[0];
+  if (!disc) return;
+  if (!disc.size || !/\.(chd|iso|pbp|zip)$/i.test(disc.name)) {
+    status("Wähle CHD, ISO, PBP oder ein ZIP mit BIN und CUE.");
+    filePicker.value = "";
+    return;
+  }
+  boot(disc);
+};
+byId("demo").onclick = () => {
+  const image = Uint8Array.from(atob("UEsDBBQAAAAIAFFgiV0iyTECygEAAAAAAQARAAAAQ29yWC1UZXN0ZGlzYy5pc2/t2t9q02AUAPAvc2gaVijaDe8WvBAGOtLhhn8qrKstiLoOG2QDQXHeiiBeS9/B59g77RF8g5os2cpgOBQ2xf1+tD2n5ztf00LgtKQhAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABR/1mWdaKw87K3N857+fPRdnqW/uj17rt8MM7PXE3T49dLT4VfHLe4lfcQxyGpSsnN2fKt8uFOaFfP2iEuQxy+LTTKZO5kP1yetWxto7OWPcpqf1Jw0gL/iGk9/wGAqyM6+o1t/gPAVXI0+du+AADAVXL+NfZzO6LVsFh1LPaq2Ks7QtWxMN4b54NXq/3t4ZNOuBeWqqWl0CpDK5zuTsq/GqwOdgdFLwBwEbZGozx9mu5//PL50+O3s9HbTPL+VrHwoJkM3gy2y57ORjMZ573+iyJ/mHWGw2GWNZO//QEAgN+2M76/mxYTf1aJJicxPmPDdHlyCW8LALhAk+W427odr4fQ6Iawsj4fGgchbnSjOl+4XtQ/VPn8jUa3Vdc35xrd9t2Vct/B8d4y/1Hkm1GVfy96vh5W+fuintU9WZEf1nm4NjvudFpdEQAAAAAAAAAAAAAAAAAAAAAAgP/dT1BLAQIUAxQAAAAIAFFgiV0iyTECygEAAAAAAQARAAAAAAAAAAAAAACAAQAAAABDb3JYLVRlc3RkaXNjLmlzb1BLBQYAAAAAAQABAD8AAAD5AQAAAAA="), char => char.charCodeAt(0));
+  boot(new File([image], "CorX-Testdisc.zip", {type:"application/zip"}));
+};
+</script>
+</html>

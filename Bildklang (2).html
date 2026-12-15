@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bildklang</title>
+<style>
+:root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #101b24; color: #eef7fa; }
+body { margin: 0; }
+main { width: min(680px, calc(100% - 32px)); margin: 32px auto; }
+h1 { margin: 0; font-size: clamp(2.4rem, 8vw, 4rem); letter-spacing: -.05em; }
+p { color: #b9ccd5; line-height: 1.5; }
+.controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 18px 0; }
+button, .file { font: inherit; font-weight: 650; color: #eef7fa; background: #243746; border: 1px solid #526c7c; border-radius: 12px; padding: 11px 15px; cursor: pointer; }
+.file { color: #102629; background: #8be8d6; border-color: #8be8d6; }
+.file:focus-within { outline: 2px solid white; outline-offset: 3px; }
+.file input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.stage { position: relative; width: fit-content; max-width: 100%; margin: auto; overflow: hidden; border-radius: 14px; background: #080e14; }
+canvas { display: block; max-width: 100%; max-height: 55vh; object-fit: contain; width: auto; height: auto; }
+.scan { position: absolute; inset: 0 auto 0 0; width: 2px; background: #91ffe7; box-shadow: 0 0 10px #91ffe7; pointer-events: none; }
+figure { margin: 18px 0 0; }
+figcaption { font-weight: 650; margin-bottom: 8px; }
+.chart { position: relative; overflow: hidden; border-radius: 12px; background: #080e14; }
+.chart svg { display: block; width: 100%; height: 128px; }
+.chart .guide { stroke: #354957; stroke-width: 1; vector-effect: non-scaling-stroke; }
+.band { fill: none; stroke-width: 2; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.low { color: #8bc7ff; stroke: #8bc7ff; }
+.mid { color: #8be8d6; stroke: #8be8d6; stroke-dasharray: 6 3; }
+.high { color: #ffd58a; stroke: #ffd58a; stroke-dasharray: 2 3; }
+.chart-details { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 12px; margin-top: 6px; font-size: .85rem; color: #b9ccd5; }
+.legend { display: flex; gap: 12px; flex-wrap: wrap; }
+audio { display: block; width: 100%; margin: 6px 0 0; }
+.tracks { display: grid; gap: 12px; margin: 16px 0; }
+.track, .metadata { background: #192a36; border: 1px solid #354957; border-radius: 12px; padding: 12px; }
+.track[aria-current="true"] { border-color: #8be8d6; }
+.track button { width: 100%; text-align: left; }
+.metadata { margin-top: 16px; }
+.metadata h2 { font-size: 1rem; margin: 0 0 8px; }
+.metadata dl { margin: 0; }
+.metadata dt { font-weight: 650; }
+.metadata dd { margin: 3px 0 9px; color: #b9ccd5; overflow-wrap: anywhere; }
+.metadata dd:last-child { margin-bottom: 0; }
+.diagonal { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.diagonal line { stroke: #91ffe7; stroke-width: 1; stroke-dasharray: 4 5; vector-effect: non-scaling-stroke; }
+.diagonal-dot { position: absolute; width: 9px; height: 9px; border-radius: 50%; background: #91ffe7; box-shadow: 0 0 8px #080e14; transform: translate(-50%, -50%); pointer-events: none; }
+input[type=range] { width: 100%; accent-color: #8be8d6; }
+</style>
+</head>
+<body>
+<main>
+<h1>Bildklang</h1>
+<p>Zwei Diagonalen lesen dein Bild von links nach rechts. Oben klingt höher, unten tiefer. Helle Stellen klingen lauter.</p>
+<div class="controls">
+<label class="file">Foto wählen<input id="file" type="file" accept="image/*"></label>
+<button id="demo" type="button">Testbild mit zwei Diagonalen</button>
+</div>
+<div class="stage">
+<canvas id="picture" role="img" aria-label="Vorschau des ausgewählten Bildes"></canvas>
+<svg class="diagonal" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+<line id="diagonal" x1="0" x2="100" y1="100" y2="0"></line>
+</svg>
+<div class="diagonal-dot" id="scan" aria-hidden="true"></div>
+</div>
+<figure>
+<figcaption id="chart-title">Tonstärke · Spur 1 ↗</figcaption>
+<div class="chart">
+<svg viewBox="0 0 127 100" preserveAspectRatio="none" role="img"
+     aria-label="Drei Kurven zeigen die relative Stärke tiefer, mittlerer und hoher Töne von links nach rechts.">
+<path class="guide" d="M0 5H127 M0 50H127 M0 95H127"></path>
+<path class="band low" id="low-band"></path>
+<path class="band mid" id="mid-band"></path>
+<path class="band high" id="high-band"></path>
+</svg>
+<div class="scan" id="chart-scan" aria-hidden="true"></div>
+</div>
+<div class="chart-details">
+<div class="legend"><span class="low">Tief</span><span class="mid">Mittel</span><span class="high">Hoch</span></div>
+<span>Links → rechts · höher = stärker</span>
+</div>
+</figure>
+<div class="tracks">
+<div class="track" id="track-1">
+<button id="select-1" type="button" aria-pressed="true">Spur 1 ↗ · unten links → oben rechts</button>
+<audio id="sound-1" controls aria-label="Spur 1, steigende Diagonale abspielen"></audio>
+</div>
+<div class="track" id="track-2">
+<button id="select-2" type="button" aria-pressed="false">Spur 2 ↘ · oben links → unten rechts</button>
+<audio id="sound-2" controls aria-label="Spur 2, fallende Diagonale abspielen"></audio>
+</div>
+</div>
+<label for="duration">Dauer pro Durchlauf · <output id="seconds">8 s</output></label>
+<input id="duration" type="range" min="3" max="18" value="8" step="1">
+<section class="metadata" aria-labelledby="metadata-title">
+<h2 id="metadata-title">Dateidaten</h2>
+<dl>
+<dt>Bild</dt><dd id="image-data"></dd>
+<dt>Spur 1 ↗</dt><dd id="audio-data-1"></dd>
+<dt>Spur 2 ↘</dt><dd id="audio-data-2"></dd>
+</dl>
+</section>
+<p id="status" role="status"></p>
+</main>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const picture = byId('picture');
+const paint = picture.getContext('2d');
+const tracks = [1, 2].map(number => ({ number, audio: byId('sound-' + number) }));
+let activeTrack = tracks[0];
+const duration = byId('duration');
+const status = byId('status');
+const columns = 128;
+const rows = 24;
+const rate = 22050;
+const grid = document.createElement('canvas');
+grid.width = columns;
+grid.height = rows;
+const sample = grid.getContext('2d', { willReadFrequently: true });
+let imageRequest = 0;
+let imageInfo;
+let frame;
+
+function makeAudio(weights, seconds) {
+  const count = rate * seconds;
+  const bytes = new ArrayBuffer(44 + count * 2);
+  const wav = new DataView(bytes);
+  const tag = (offset, value) => {
+    for (let i = 0; i < value.length; i++) wav.setUint8(offset + i, value.charCodeAt(i));
+  };
+  tag(0, 'RIFF');
+  wav.setUint32(4, bytes.byteLength - 8, true);
+  tag(8, 'WAVE');
+  tag(12, 'fmt ');
+  wav.setUint32(16, 16, true);
+  wav.setUint16(20, 1, true);
+  wav.setUint16(22, 1, true);
+  wav.setUint32(24, rate, true);
+  wav.setUint32(28, rate * 2, true);
+  wav.setUint16(32, 2, true);
+  wav.setUint16(34, 16, true);
+  tag(36, 'data');
+  wav.setUint32(40, count * 2, true);
+
+  const steps = Array.from({ length: rows }, (_, row) =>
+    2 * Math.PI * 220 * 2 ** (2 * (1 - row / (rows - 1))) / rate);
+
+  for (let i = 0; i < count; i++) {
+    const position = i / (count - 1) * (columns - 1);
+    const left = Math.min(columns - 2, Math.floor(position));
+    const mix = position - left;
+    let signal = 0;
+    for (let row = 0; row < rows; row++) {
+      const index = row * columns + left;
+      const gain = weights[index] * (1 - mix) + weights[index + 1] * mix;
+      signal += gain * Math.sin(i * steps[row]);
+    }
+    const fade = Math.min(1, i / 440, (count - 1 - i) / 440);
+    wav.setInt16(44 + i * 2, Math.round(Math.tanh(signal * 0.22) * fade * 22000), true);
+  }
+
+  return new Blob([bytes], { type: 'audio/wav' });
+}
+
+function formatSize(bytes) {
+  const format = new Intl.NumberFormat('de-DE', { maximumFractionDigits: 2 });
+  const unit = bytes >= 1000000 ? 'MB' : 'kB';
+  const divisor = unit === 'MB' ? 1000000 : 1000;
+  return format.format(bytes / divisor) + ' ' + unit + ' (' + format.format(bytes) + ' Byte)';
+}
+
+function diagonalWeights(pixels, rising) {
+  const weights = new Float32Array(columns * rows);
+  for (let col = 0; col < columns; col++) {
+    // Interpolate between the two grid rows nearest the diagonal.
+    const progress = col / (columns - 1);
+    const center = (rising ? 1 - progress : progress) * (rows - 1);
+    for (let row = Math.floor(center); row <= Math.ceil(center); row++) {
+      const index = row * columns + col;
+      const p = index * 4;
+      const light = (0.2126 * pixels[p] + 0.7152 * pixels[p + 1] + 0.0722 * pixels[p + 2]) / 255;
+      weights[index] = light ** 2 * (1 - Math.abs(row - center));
+    }
+  }
+  return weights;
+}
+
+function refreshTracks() {
+  const seconds = Number(duration.value);
+  sample.clearRect(0, 0, columns, rows);
+  sample.drawImage(picture, 0, 0, columns, rows);
+  const pixels = sample.getImageData(0, 0, columns, rows).data;
+  for (const track of tracks) {
+    track.audio.pause();
+    track.audio.removeAttribute('src');
+    if (track.url) URL.revokeObjectURL(track.url);
+    track.weights = diagonalWeights(pixels, track.number === 1);
+    const blob = makeAudio(track.weights, seconds);
+    track.url = URL.createObjectURL(blob);
+    track.audio.src = track.url;
+    byId('audio-data-' + track.number).textContent =
+      'WAV · PCM 16 Bit · Mono · 22.050 Hz · ' + seconds + ' s · ' + formatSize(blob.size);
+  }
+  byId('image-data').textContent = imageInfo.name + ' · ' + imageInfo.type + ' · ' +
+    imageInfo.width + ' × ' + imageInfo.height + ' px · ' + formatSize(imageInfo.bytes);
+  selectTrack(activeTrack);
+  moveScan(0);
+  status.textContent = 'Beide Spuren sind bereit.';
+}
+
+function showDemo() {
+  imageRequest++;
+  picture.width = 640;
+  picture.height = 360;
+  paint.fillStyle = '#000';
+  paint.fillRect(0, 0, 640, 360);
+  paint.strokeStyle = '#fff';
+  paint.lineWidth = 22;
+  paint.lineCap = 'round';
+  paint.beginPath();
+  paint.moveTo(0, 360);
+  paint.lineTo(640, 0);
+  paint.moveTo(0, 0);
+  paint.lineTo(640, 360);
+  paint.stroke();
+  const png = picture.toDataURL('image/png').split(',')[1];
+  imageInfo = { name: 'Testbild', type: 'PNG (erzeugt)', width: picture.width,
+    height: picture.height, bytes: atob(png).length };
+  refreshTracks();
+}
+
+byId('file').addEventListener('change', event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  event.target.value = '';
+  const request = ++imageRequest;
+  const url = URL.createObjectURL(file);
+  const image = new Image();
+  image.onload = () => {
+    URL.revokeObjectURL(url);
+    if (request !== imageRequest) return;
+    const scale = Math.min(1, 960 / Math.max(image.naturalWidth, image.naturalHeight));
+    picture.width = Math.max(1, Math.round(image.naturalWidth * scale));
+    picture.height = Math.max(1, Math.round(image.naturalHeight * scale));
+    paint.fillStyle = '#000';
+    paint.fillRect(0, 0, picture.width, picture.height);
+    paint.drawImage(image, 0, 0, picture.width, picture.height);
+    imageInfo = { name: file.name, type: file.type || 'Bilddatei', bytes: file.size,
+      width: image.naturalWidth, height: image.naturalHeight };
+    refreshTracks();
+  };
+  image.onerror = () => {
+    URL.revokeObjectURL(url);
+    if (request === imageRequest) status.textContent = 'Das Bild konnte nicht geöffnet werden. Versuch es mit JPG oder PNG.';
+  };
+  image.src = url;
+});
+
+function drawBands(weights) {
+  const bands = ['high-band', 'mid-band', 'low-band'];
+  const rowsPerBand = rows / bands.length;
+  for (const [band, id] of bands.entries()) {
+    const points = [];
+    const firstRow = band * rowsPerBand;
+    for (let col = 0; col < columns; col++) {
+      let sumOfSquares = 0;
+      for (let row = firstRow; row < firstRow + rowsPerBand; row++) {
+        const gain = weights[row * columns + col];
+        sumOfSquares += gain * gain;
+      }
+      const strength = Math.sqrt(sumOfSquares / rowsPerBand);
+      points.push(col + ' ' + (95 - strength * 90).toFixed(2));
+    }
+    byId(id).setAttribute('d', 'M' + points.join(' L'));
+  }
+}
+
+function moveScan(progress) {
+  const position = (progress * 100) + '%';
+  byId('scan').style.left = position;
+  byId('scan').style.top = ((activeTrack.number === 1 ? 1 - progress : progress) * 100) + '%';
+  byId('chart-scan').style.left = position;
+}
+
+function updateScan() {
+  cancelAnimationFrame(frame);
+  const { audio } = activeTrack;
+  const progress = audio.duration > 0 ? audio.currentTime / audio.duration : 0;
+  moveScan(progress);
+  if (!audio.paused && !audio.ended) frame = requestAnimationFrame(updateScan);
+}
+
+function selectTrack(track) {
+  activeTrack = track;
+  for (const item of tracks) {
+    const selected = item === track;
+    if (!selected) item.audio.pause();
+    byId('track-' + item.number).setAttribute('aria-current', String(selected));
+    byId('select-' + item.number).setAttribute('aria-pressed', String(selected));
+  }
+  const rising = track.number === 1;
+  byId('diagonal').setAttribute('y1', rising ? '100' : '0');
+  byId('diagonal').setAttribute('y2', rising ? '0' : '100');
+  byId('chart-title').textContent = 'Tonstärke · Spur ' + track.number + (rising ? ' ↗' : ' ↘');
+  drawBands(track.weights);
+  updateScan();
+}
+
+for (const track of tracks) {
+  byId('select-' + track.number).addEventListener('click', () => selectTrack(track));
+  track.audio.addEventListener('play', () => selectTrack(track));
+  for (const event of ['pause', 'seeked', 'ended']) {
+    track.audio.addEventListener(event, () => {
+      if (track === activeTrack) updateScan();
+    });
+  }
+}
+duration.addEventListener('input', () => { byId('seconds').textContent = duration.value + ' s'; });
+duration.addEventListener('change', refreshTracks);
+byId('demo').addEventListener('click', showDemo);
+showDemo();
+</script>
+</body>
+</html>

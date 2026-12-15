@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Karin · ZeroCore Rover-Labor</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101718;color:#e4efea;font:16px system-ui}main{max-width:950px;margin:auto;padding:20px}h1{font-size:clamp(24px,5vw,36px);margin:0 0 12px}h2{font-size:17px;margin:0 0 8px}button{background:#203333;color:inherit;border:1px solid #52736c;border-radius:7px;padding:10px;font:inherit;min-height:44px}button[aria-pressed=true],button.primary{background:#86e1bc;color:#132b23}button:focus-visible{outline:2px solid #ffd47c}button:disabled{opacity:.5}.controls{display:flex;flex-wrap:wrap;gap:7px;margin:12px 0}.panels{display:grid;grid-template-columns:1.55fr 1fr;gap:12px}.panel{padding:12px;background:#1a2425;border:1px solid #314241;border-radius:10px}canvas{display:block;width:100%;height:auto;border-radius:6px;background:#322820}#feed{margin-top:10px}#log{padding-left:22px;max-height:210px;overflow:auto}li{margin:5px 0}#status{color:#a7e4c9}small{color:#c3d6ce}@media(max-width:680px){.panels{grid-template-columns:1fr}}
+</style>
+<main>
+<h1>Karin · ZeroCore Rover-Labor</h1>
+<div class="controls">
+<button class="primary" id="run">Mission starten</button><button id="step">Ein Tick</button><button id="reset">Neustart</button><button id="sound" aria-pressed="false">Ton aus</button><button id="fault">Nächstes Funkpaket verlieren</button>
+</div>
+<p id="status" role="status"></p>
+<div class="panels">
+<section class="panel"><h2>Geländekarte</h2><canvas id="map" width="600" height="360" aria-label="Geländekarte der drei Rover"></canvas></section>
+<section class="panel">
+<h2>Roverkamera</h2><div class="controls" id="select"></div>
+<canvas id="camera" width="420" height="200" aria-label="Synthetisches Bild der Roverkamera"></canvas>
+<p id="feed"></p>
+</section>
+</div>
+<section class="panel" style="margin-top:12px"><h2>Funk und Werkzeuge</h2><ol id="log" reversed></ol></section>
+</main>
+<script id="kernel">
+"use strict";
+const WIDTH = 10, HEIGHT = 6;
+const BASE = [1, 4], SAMPLE = [8, 1], RELAY = [5, 4];
+const ROCKS = new Set(["3,0","3,1","3,2","3,3","6,2","6,3","7,3","7,4"]);
+const same = (left, right) => left[0] === right[0] && left[1] === right[1];
+const key = (point) => point.join(",");
+
+class Meps {
+  constructor() {
+    this.states = new Uint8Array(3);
+  }
+
+  read(address) {
+    return (this.states[address >> 3] >> (address & 7)) & 1;
+  }
+
+  write(address, bit) {
+    const byte = address >> 3, shift = address & 7;
+    this.states[byte] = (this.states[byte] & ~(1 << shift)) | (bit << shift);
+  }
+
+  resolve(bundle, flags) {
+    const start = bundle * 6;
+    flags.forEach((flag, index) => this.write(start + index, Number(flag)));
+    // Dieselbe Bitbelegung und Regel wie in Karin_MEPS_512.py.
+    for (let strand = 0; strand < 3; strand++) {
+      this.write(start + strand + 3, this.read(start + strand));
+    }
+    return Array.from({length: 3}, (_, index) => this.read(start + index + 3)).join("");
+  }
+}
+
+class Karin {
+  constructor(rover, memory, bundle) {
+    this.rover = rover;
+    this.memory = memory;
+    this.bundle = bundle;
+    this.inbox = new Set();
+    this.bits = "000";
+  }
+
+  decide() {
+    const rover = this.rover;
+    let goal, tool, ready;
+    switch (rover.id) {
+      case "A":
+        goal = SAMPLE;
+        tool = "Kamera";
+        ready = true;
+        break;
+      case "C":
+        goal = rover.done ? RELAY : (rover.scanned ? [8, 2] : RELAY);
+        tool = rover.done ? "Relais" : (rover.scanned ? "Probenarm" : "Relais");
+        ready = true;
+        break;
+      default:
+        goal = rover.loaded ? BASE : [9, 2];
+        tool = rover.loaded ? "Ablage" : "Ladegreifer";
+        ready = rover.loaded || this.inbox.has("Probe bereit");
+    }
+    const arrived = same(rover.pos, goal);
+    this.bits = this.memory.resolve(this.bundle, [ready, arrived, rover.done]);
+    if (this.bits[2] === "1") {
+      return rover.id === "C" && !arrived ? {goal} : {wait: "Auftrag erledigt"};
+    }
+    if (this.bits[0] === "0") return {wait: "Wartet auf Probenmeldung"};
+    if (this.bits[1] === "0") return {goal};
+    if (tool === "Relais" && !this.inbox.has("Fundstelle kartiert")) {
+      return {wait: "Relais aktiv · wartet auf Scout"};
+    }
+    return {tool};
+  }
+}
+
+class Kernel {
+  constructor() {
+    this.tick = 0;
+    this.seq = 0;
+    this.finished = false;
+    this.loseNext = false;
+    this.radio = [];
+    this.events = [];
+    this.memory = new Meps();
+    this.rovers = [
+      {id:"A", role:"Scout", pos:[1, 1], color:"#93e7b6"},
+      {id:"B", role:"Transport", pos:[...BASE], color:"#ffd180"},
+      {id:"C", role:"Forschung", pos:[2, 5], color:"#97c6ff"}
+    ];
+    this.rovers.forEach((rover, index) => {
+      rover.karin = new Karin(rover, this.memory, index);
+      rover.activity = "Bereit";
+      rover.heading = [1, 0];
+    });
+    this.log("Basis", "Drei Karin-Instanzen bereit");
+  }
+
+  log(who, text, tone = 0) {
+    this.events.push({tick:this.tick, who, text, tone});
+  }
+
+  send(from, to, payload) {
+    const routed = {id:++this.seq, from, to, payload, next:this.tick + 2};
+    this.radio.push(routed);
+    this.log(from, "Paket " + routed.id + " → " + to + " · " + payload, 560);
+  }
+
+  deliver() {
+    const pending = [];
+    for (const packet of this.radio) {
+      if (packet.next > this.tick) {
+        pending.push(packet);
+        continue;
+      }
+      if (this.loseNext) {
+        this.loseNext = false;
+        packet.next = this.tick + 2;
+        pending.push(packet);
+        this.log("Funk", "Paket " + packet.id + " verloren · erneuter Versuch", 190);
+        continue;
+      }
+      this.rovers.find(rover => rover.id === packet.to).karin.inbox.add(packet.payload);
+      this.log("Funk", "Paket " + packet.id + " bei " + packet.to + " angekommen", 740);
+    }
+    this.radio = pending;
+  }
+
+  navigate(rover, goal) {
+    const blocked = new Set(this.rovers.filter(other => other !== rover).map(other => key(other.pos)));
+    const queue = [{point:rover.pos, first:null}];
+    const visited = new Set([key(rover.pos)]);
+    for (let i = 0; i < queue.length; i++) {
+      const {point, first} = queue[i];
+      if (same(point, goal)) return first;
+      for (const [dx, dy] of [[1,0],[0,-1],[-1,0],[0,1]]) {
+        const next = [point[0] + dx, point[1] + dy], id = key(next);
+        if (next[0] < 0 || next[1] < 0 || next[0] >= WIDTH || next[1] >= HEIGHT
+            || visited.has(id) || ROCKS.has(id) || blocked.has(id)) continue;
+        visited.add(id);
+        queue.push({point:next, first:first || next});
+      }
+    }
+    return null;
+  }
+
+  useTool(rover, tool) {
+    rover.activity = tool;
+    switch (tool) {
+      case "Kamera":
+        rover.done = true;
+        rover.capture = {pos:[...rover.pos], heading:[...rover.heading], tick:this.tick};
+        this.log("A", "Kamerabild der Fundstelle aufgenommen", 860);
+        this.send("A", "C", "Fundstelle kartiert");
+        break;
+      case "Relais":
+        rover.scanned = true;
+        this.log("C", "Fundmeldung empfangen · Route zur Probe", 490);
+        break;
+      case "Probenarm":
+        rover.done = true;
+        this.log("C", "Gesteinsprobe entnommen", 320);
+        this.send("C", "B", "Probe bereit");
+        break;
+      case "Ladegreifer":
+        rover.loaded = true;
+        this.log("B", "Probe übernommen", 410);
+        break;
+      case "Ablage":
+        rover.done = true;
+        this.log("B", "Probe an Basis abgeliefert", 980);
+        break;
+    }
+  }
+
+  step() {
+    if (this.finished) return;
+    this.tick++;
+    this.deliver();
+    for (const rover of this.rovers) {
+      const action = rover.karin.decide();
+      if (action.tool) {
+        this.useTool(rover, action.tool);
+      } else if (action.goal) {
+        const next = this.navigate(rover, action.goal);
+        rover.activity = next ? "Navigation → " + action.goal.join("/") : "Wartet auf freie Route";
+        if (next) {
+          rover.heading = next.map((coordinate, index) => coordinate - rover.pos[index]);
+          rover.pos = next;
+        }
+      } else {
+        rover.activity = action.wait;
+      }
+    }
+    this.finished = this.rovers.every(rover => rover.done) && same(this.rovers[2].pos, RELAY);
+    if (this.finished) this.log("Basis", "Mission abgeschlossen", 1050);
+  }
+}
+</script>
+<script>
+"use strict";
+const get = id => document.getElementById(id);
+let mission = new Kernel(), selected = 0, timer = null, audio = null, audible = false;
+
+function paintMap() {
+  const ctx = get("map").getContext("2d"), cell = 60;
+  ctx.fillStyle = "#382c24";
+  ctx.fillRect(0, 0, 600, 360);
+  for (let y = 0; y < HEIGHT; y++) for (let x = 0; x < WIDTH; x++) {
+    ctx.fillStyle = ROCKS.has(key([x,y])) ? "#756053" : (x+y)%2 ? "#463529" : "#4c392d";
+    ctx.fillRect(x*cell+1,y*cell+1,cell-2,cell-2);
+  }
+  ctx.font = "13px system-ui";
+  for (const [point, label] of [[BASE,"Basis"],[RELAY,"Relais"],[SAMPLE,"Probe"]]) {
+    ctx.fillStyle = "#f3ca96";
+    ctx.fillText(label, point[0]*cell+5, point[1]*cell+54);
+  }
+  for (const [index, rover] of mission.rovers.entries()) {
+    ctx.beginPath();
+    ctx.arc(rover.pos[0]*cell+30,rover.pos[1]*cell+25,17,0,Math.PI*2);
+    ctx.fillStyle = rover.color;
+    ctx.fill();
+    if (index === selected) {
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
+    ctx.font = "bold 18px system-ui";
+    ctx.fillStyle = "#162021";
+    ctx.fillText(rover.id,rover.pos[0]*cell+24,rover.pos[1]*cell+31);
+  }
+}
+
+function paintCamera(rover) {
+  const ctx = get("camera").getContext("2d");
+  const frame = rover.capture || rover;
+  const [x,y] = frame.pos, [dx,dy] = frame.heading;
+  const gradient = ctx.createLinearGradient(0,0,0,200);
+  gradient.addColorStop(0,"#221d26");
+  gradient.addColorStop(.55,"#a37359");
+  gradient.addColorStop(1,"#30241e");
+  ctx.fillStyle = gradient;
+  ctx.fillRect(0,0,420,200);
+  ctx.fillStyle = "#7d5845";
+  ctx.beginPath();
+  ctx.moveTo(0,139);
+  for (let i=0; i<=14; i++) ctx.lineTo(i*30, 95+((i*37+x*17+y*59)%42));
+  ctx.lineTo(420,200);
+  ctx.lineTo(0,200);
+  ctx.fill();
+  for (const rock of ROCKS) {
+    const [rx,ry] = rock.split(",").map(Number), vx = rx-x, vy = ry-y;
+    const distance = vx*dx+vy*dy, side = -vx*dy+vy*dx;
+    if (distance < 1 || Math.abs(side)>distance) continue;
+    const cx = 210+side*130/distance, cy = 115+70/distance;
+    ctx.fillStyle = "#3e302b";
+    ctx.beginPath();
+    ctx.ellipse(cx,cy,30/distance,15/distance,0,0,Math.PI*2);
+    ctx.fill();
+  }
+  ctx.strokeStyle = "#aff0ce";
+  ctx.strokeRect(188,82,44,32);
+  ctx.fillStyle = "#e1ffee";
+  ctx.font = "15px monospace";
+  ctx.fillText(rover.id+" / "+x+":"+y+" / "+(rover.capture ? "AUFNAHME T"+frame.tick : "LIVE"),12,22);
+}
+
+function render() {
+  const rover = mission.rovers[selected];
+  paintMap();
+  paintCamera(rover);
+  get("feed").textContent = rover.role + " · " + rover.activity + " · MEPS " + rover.karin.bits;
+  get("status").textContent = "Tick " + mission.tick + " · " + (mission.finished ? "Probe an der Basis" : "Funkwarteschlange " + mission.radio.length);
+  get("run").textContent = timer ? "Pause" : mission.tick ? "Weiter" : "Mission starten";
+  get("run").disabled = mission.finished;
+  get("step").disabled = mission.finished;
+  get("fault").disabled = mission.finished || mission.loseNext;
+  get("fault").textContent = mission.loseNext ? "Paketverlust vorgemerkt" : "Nächstes Funkpaket verlieren";
+  [...get("select").children].forEach((button,index) => button.setAttribute("aria-pressed", index === selected));
+  get("log").replaceChildren(...mission.events.slice(-30).reverse().map(event => {
+    const item = document.createElement("li");
+    item.textContent = "T" + event.tick + " · " + event.who + " · " + event.text;
+    return item;
+  }));
+}
+
+function play(frequency, delay = 0) {
+  if (!audible || audio.state !== "running" || !frequency) return;
+  const oscillator = audio.createOscillator(), gain = audio.createGain();
+  const start = audio.currentTime + delay;
+  oscillator.frequency.value = frequency;
+  gain.gain.setValueAtTime(.08,start);
+  gain.gain.exponentialRampToValueAtTime(.001,start+.13);
+  oscillator.connect(gain).connect(audio.destination);
+  oscillator.start(start);
+  oscillator.stop(start+.14);
+}
+
+function stop() {
+  clearInterval(timer);
+  timer = null;
+}
+
+function advance() {
+  const before = mission.events.length;
+  mission.step();
+  mission.events.slice(before).forEach((event,index) => play(event.tone,index*.1));
+  if (mission.finished) stop();
+  render();
+}
+
+mission.rovers.forEach((rover,index) => {
+  const button = document.createElement("button");
+  button.textContent = rover.id + " " + rover.role;
+  button.onclick = () => { selected = index; render(); };
+  get("select").append(button);
+});
+get("run").onclick = () => {
+  if (timer) stop();
+  else timer = setInterval(advance,420);
+  render();
+};
+get("step").onclick = () => { stop(); advance(); };
+get("reset").onclick = () => { stop(); mission = new Kernel(); render(); };
+get("fault").onclick = () => { mission.loseNext = true; render(); };
+get("sound").onclick = async () => {
+  if (audible) audible = false;
+  else {
+    try {
+      const Audio = window.AudioContext || window.webkitAudioContext;
+      audio ||= new Audio();
+      await audio.resume();
+      audible = true;
+      play(520);
+    } catch {
+      get("sound").textContent = "Audio hier nicht verfügbar";
+      return;
+    }
+  }
+  get("sound").setAttribute("aria-pressed",audible);
+  get("sound").textContent = audible ? "Ton an" : "Ton aus";
+};
+render();
+</script>
+</html>
